@@ -1,0 +1,46 @@
+#!/bin/bash
+# ==============================================================================
+# K3s Node Bootstrap - Base OS Preparation
+# ==============================================================================
+# Prepares the EC2 instance for K3s installation via Ansible.
+# ==============================================================================
+
+set -euo pipefail
+
+hostnamectl set-hostname "${name}"
+
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -y
+apt-get upgrade -y
+
+apt-get install -y \
+  curl \
+  wget \
+  apt-transport-https \
+  ca-certificates \
+  gnupg \
+  lsb-release \
+  unzip \
+  jq \
+  nfs-common
+
+# Install AWS CLI v2
+curl -fsSL "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip" -o /tmp/awscliv2.zip
+unzip -q /tmp/awscliv2.zip -d /tmp
+/tmp/aws/install
+rm -rf /tmp/aws /tmp/awscliv2.zip
+
+# Install CloudWatch Agent
+wget -q https://amazoncloudwatch-agent.s3.amazonaws.com/ubuntu/amd64/latest/amazon-cloudwatch-agent.deb -O /tmp/amazon-cloudwatch-agent.deb
+dpkg -i /tmp/amazon-cloudwatch-agent.deb
+rm /tmp/amazon-cloudwatch-agent.deb
+
+# Configure sysctl for Kubernetes
+cat > /etc/sysctl.d/k3s.conf <<EOF
+net.bridge.bridge-nf-call-iptables  = 1
+net.bridge.bridge-nf-call-ip6tables = 1
+net.ipv4.ip_forward                 = 1
+EOF
+sysctl --system
+
+echo "Bootstrap complete for ${name} (role=${role}, index=${node_index})" | tee /var/log/bootstrap.log

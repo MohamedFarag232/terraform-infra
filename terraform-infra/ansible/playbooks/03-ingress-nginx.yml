@@ -1,0 +1,53 @@
+---
+- name: Deploy ingress-nginx Controller on K3s (HA NodePort 30080)
+  hosts: control_plane[0]
+  become: true
+  gather_facts: false
+  vars:
+    ingress_ns: "{{ ingress_nginx_namespace | default('ingress-nginx') }}"
+    ingress_chart_version: "{{ ingress_nginx_chart_version | default('4.11.3') }}"
+    ingress_replicas: "{{ ingress_nginx_replicas | default(2) }}"
+    nodeport: "{{ k3s_nodeport | default(30080) }}"
+  tasks:
+    - name: Add ingress-nginx Helm repository
+      ansible.builtin.command: helm repo add ingress-nginx https://kubernetes.github.io/ingress-nginx
+      environment:
+        KUBECONFIG: /etc/rancher/k3s/k3s.yaml
+      changed_when: false
+
+    - name: Update Helm repositories
+      ansible.builtin.command: helm repo update
+      environment:
+        KUBECONFIG: /etc/rancher/k3s/k3s.yaml
+      changed_when: false
+
+    - name: Install or upgrade ingress-nginx HA exposed via NodePort
+      ansible.builtin.command: >
+        helm upgrade --install ingress-nginx ingress-nginx/ingress-nginx
+        --version {{ ingress_chart_version }}
+        --namespace {{ ingress_ns }}
+        --create-namespace
+        --set controller.replicaCount={{ ingress_replicas }}
+        --set controller.podDisruptionBudget.enabled=true
+        --set controller.podDisruptionBudget.minAvailable=1
+        --set controller.topologySpreadConstraints[0].maxSkew=1
+        --set controller.topologySpreadConstraints[0].topologyKey=kubernetes.io/hostname
+        --set controller.topologySpreadConstraints[0].whenUnsatisfiable=ScheduleAnyway
+        --set controller.topologySpreadConstraints[0].labelSelector.matchLabels.app\.kubernetes\.io/name=ingress-nginx
+        --set controller.service.type=NodePort
+        --set controller.service.nodePorts.http={{ nodeport }}
+        --set controller.service.externalTrafficPolicy=Local
+        --set controller.config.use-forwarded-headers=true
+        --set controller.config.compute-full-forwarded-for=true
+        --set controller.resources.requests.cpu=100m
+        --set controller.resources.requests.memory=128Mi
+        --set controller.resources.limits.cpu=500m
+        --set controller.resources.limits.memory=512Mi
+        --wait --timeout 5m
+      environment:
+        KUBECONFIG: /etc/rancher/k3s/k3s.yaml
+      changed_when: true
+
+    - name: Verify ingress-nginx rollout status
+      ansible.builtin.command: k3s kubectl -n {{ ingress_ns }} rollout status deployment/ingress-nginx-controller --timeout=120s
+      changed_when: false

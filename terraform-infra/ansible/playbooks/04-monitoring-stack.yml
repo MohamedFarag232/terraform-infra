@@ -1,0 +1,183 @@
+---
+- name: Deploy EBS CSI Driver, Prometheus, Grafana, Node Exporter, kube-state-metrics, and Fluent Bit in K3s
+  hosts: control_plane[0]
+  become: true
+  gather_facts: false
+  vars:
+    monitoring_ns: "{{ monitoring_namespace | default('monitoring') }}"
+    retention: "{{ prometheus_retention | default('15d') }}"
+    storage_class: "{{ monitoring_storage_class | default('ebs-gp3') }}"
+    ebs_csi_chart_version: "{{ aws_ebs_csi_chart_version | default('2.36.0') }}"
+    cw_k8s_log_group: "{{ kubernetes_log_group }}"
+    region: "{{ ansible_aws_ssm_region | default('us-east-1') }}"
+    inv_app_label: "{{ inventory_service_app_label | default('inventory-service') }}"
+    inv_metrics_port: "{{ inventory_service_metrics_port | default('http') }}"
+    inv_metrics_path: "{{ inventory_service_metrics_path | default('/actuator/prometheus') }}"
+  tasks:
+    - name: Add Helm repositories
+      ansible.builtin.command: "{{ item }}"
+      loop:
+        - helm repo add aws-ebs-csi-driver https://kubernetes-sigs.github.io/aws-ebs-csi-driver
+        - helm repo add prometheus-community https://prometheus-community.github.io/helm-charts
+        - helm repo add fluent https://fluent.github.io/helm-charts
+        - helm repo update
+      environment:
+        KUBECONFIG: /etc/rancher/k3s/k3s.yaml
+      changed_when: false
+
+    - name: Install or upgrade AWS EBS CSI Driver
+      ansible.builtin.command: >
+        helm upgrade --install aws-ebs-csi-driver aws-ebs-csi-driver/aws-ebs-csi-driver
+        --version {{ ebs_csi_chart_version }}
+        --namespace kube-system
+        --set controller.replicaCount=2
+        --set controller.region={{ region }}
+        --set controller.hostNetwork=true
+        --set controller.dnsPolicy=ClusterFirstWithHostNet
+        --wait --timeout 5m
+      environment:
+        KUBECONFIG: /etc/rancher/k3s/k3s.yaml
+      when: storage_class == 'ebs-gp3'
+      changed_when: true
+
+    - name: Create encrypted gp3 StorageClass (WaitForFirstConsumer for AZ-aware binding)
+      ansible.builtin.copy:
+        dest: /tmp/ebs-gp3-sc.yaml
+        mode: "0644"
+        content: |
+          apiVersion: storage.k8s.io/v1
+          kind: StorageClass
+          metadata:
+            name: ebs-gp3
+          provisioner: ebs.csi.aws.com
+          volumeBindingMode: WaitForFirstConsumer
+          reclaimPolicy: Retain
+          allowVolumeExpansion: true
+          parameters:
+            type: gp3
+            encrypted: "true"
+      when: storage_class == 'ebs-gp3'
+
+    - name: Apply ebs-gp3 StorageClass
+      ansible.builtin.command: k3s kubectl apply -f /tmp/ebs-gp3-sc.yaml
+      when: storage_class == 'ebs-gp3'
+      changed_when: true
+
+    - name: Install or upgrade kube-prometheus-stack (ClusterIP only, EBS CSI persistence, resource limits)
+      ansible.builtin.command: >
+        helm upgrade --install kube-prometheus-stack prometheus-community/kube-prometheus-stack
+        --namespace {{ monitoring_ns }}
+        --create-namespace
+        --set prometheus.service.type=ClusterIP
+        --set grafana.service.type=ClusterIP
+        --set nodeExporter.enabled=true
+        --set kubeStateMetrics.enabled=true
+        --set prometheus-node-exporter.resources.requests.cpu=50m
+        --set prometheus-node-exporter.resources.requests.memory=64Mi
+        --set prometheus-node-exporter.resources.limits.cpu=150m
+        --set prometheus-node-exporter.resources.limits.memory=128Mi
+        --set kube-state-metrics.resources.requests.cpu=50m
+        --set kube-state-metrics.resources.requests.memory=64Mi
+        --set kube-state-metrics.resources.limits.cpu=150m
+        --set kube-state-metrics.resources.limits.memory=192Mi
+        --set prometheus.prometheusSpec.retention={{ retention }}
+        --set prometheus.prometheusSpec.serviceMonitorSelectorNilUsesHelmValues=false
+        --set prometheus.prometheusSpec.storageSpec.volumeClaimTemplate.spec.storageClassName={{ storage_class }}
+        --set prometheus.prometheusSpec.storageSpec.volumeClaimTemplate.spec.accessModes[0]=ReadWriteOnce
+        --set prometheus.prometheusSpec.storageSpec.volumeClaimTemplate.spec.resources.requests.storage=20Gi
+        --set prometheus.prometheusSpec.resources.requests.cpu=250m
+        --set prometheus.prometheusSpec.resources.requests.memory=512Mi
+        --set prometheus.prometheusSpec.resources.limits.cpu=1000m
+        --set prometheus.prometheusSpec.resources.limits.memory=2Gi
+        --set grafana.persistence.enabled=true
+        --set grafana.persistence.storageClassName={{ storage_class }}
+        --set grafana.persistence.size=5Gi
+        --set grafana.resources.requests.cpu=100m
+        --set grafana.resources.requests.memory=256Mi
+        --set grafana.resources.limits.cpu=500m
+        --set grafana.resources.limits.memory=512Mi
+        --wait --timeout 10m
+      environment:
+        KUBECONFIG: /etc/rancher/k3s/k3s.yaml
+      changed_when: true
+
+    - name: Write configurable ServiceMonitor for Inventory Service
+      ansible.builtin.copy:
+        dest: /tmp/inventory-servicemonitor.yaml
+        mode: "0644"
+        content: |
+          apiVersion: monitoring.coreos.com/v1
+          kind: ServiceMonitor
+          metadata:
+            name: inventory-service
+            namespace: {{ monitoring_ns }}
+            labels:
+              release: kube-prometheus-stack
+          spec:
+            selector:
+              matchLabels:
+                app: {{ inv_app_label }}
+            namespaceSelector:
+              any: true
+            endpoints:
+              - port: {{ inv_metrics_port }}
+                path: {{ inv_metrics_path }}
+                interval: 30s
+
+    - name: Apply Inventory ServiceMonitor
+      ansible.builtin.command: k3s kubectl apply -f /tmp/inventory-servicemonitor.yaml
+      changed_when: true
+
+    - name: Write Fluent Bit values (hostNetwork=true so IMDSv2 hop-limit=1 works for CloudWatch auth)
+      ansible.builtin.copy:
+        dest: /tmp/fluent-bit-values.yaml
+        mode: "0644"
+        content: |
+          hostNetwork: true
+          dnsPolicy: ClusterFirstWithHostNet
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 200m
+              memory: 192Mi
+          config:
+            inputs: |
+              [INPUT]
+                  Name              tail
+                  Tag               kube.*
+                  Path              /var/log/containers/*.log
+                  Exclude_Path      /var/log/containers/*kube-system*.log,/var/log/containers/*monitoring*.log
+                  Parser            cri
+                  DB                /var/log/flb_kube.db
+                  Mem_Buf_Limit     5MB
+                  Skip_Long_Lines   On
+                  Refresh_Interval  10
+            filters: |
+              [FILTER]
+                  Name                kubernetes
+                  Match               kube.*
+                  Kube_URL            https://kubernetes.default.svc:443
+                  Merge_Log           On
+                  Keep_Log            Off
+                  K8S-Logging.Parser  On
+                  K8S-Logging.Exclude On
+            outputs: |
+              [OUTPUT]
+                  Name                cloudwatch_logs
+                  Match               kube.*
+                  region              {{ region }}
+                  log_group_name      {{ cw_k8s_log_group }}
+                  log_stream_prefix   k3s-
+                  auto_create_group   false
+
+    - name: Install or upgrade Fluent Bit DaemonSet for Kubernetes container logs
+      ansible.builtin.command: >
+        helm upgrade --install fluent-bit fluent/fluent-bit
+        --namespace {{ monitoring_ns }}
+        -f /tmp/fluent-bit-values.yaml
+        --wait --timeout 5m
+      environment:
+        KUBECONFIG: /etc/rancher/k3s/k3s.yaml
+      changed_when: true

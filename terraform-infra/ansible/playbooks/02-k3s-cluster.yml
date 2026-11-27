@@ -1,0 +1,148 @@
+---
+- name: Initialize primary K3s Control Plane (embedded etcd HA)
+  hosts: control_plane[0]
+  become: true
+  gather_facts: true
+  tasks:
+    - name: Check if K3s is already installed
+      ansible.builtin.stat:
+        path: /usr/local/bin/k3s
+      register: k3s_bin
+
+    - name: Install K3s server on primary control plane with cluster-init and NLB TLS SAN
+      ansible.builtin.shell: |
+        curl -sfL https://get.k3s.io | INSTALL_K3S_VERSION="{{ k3s_version | default('v1.30.4+k3s1') }}" \
+          K3S_NODE_NAME="{{ inventory_hostname }}" \
+          sh -s - server \
+          --cluster-init \
+          --tls-san "{{ k3s_api_endpoint }}" \
+          --tls-san "{{ private_ip }}" \
+          --disable traefik \
+          --write-kubeconfig-mode 640
+      when: not k3s_bin.stat.exists
+      changed_when: true
+
+    - name: Wait for primary K3s node-token
+      ansible.builtin.wait_for:
+        path: /var/lib/rancher/k3s/server/node-token
+        timeout: 120
+
+    - name: Wait for primary K3s API port 6443 locally
+      ansible.builtin.wait_for:
+        host: "{{ private_ip }}"
+        port: 6443
+        timeout: 120
+
+    - name: Wait for internal NLB endpoint to become reachable on port 6443
+      ansible.builtin.wait_for:
+        host: "{{ k3s_api_endpoint }}"
+        port: 6443
+        timeout: 180
+
+    - name: Read K3s cluster join token securely into memory
+      ansible.builtin.slurp:
+        src: /var/lib/rancher/k3s/server/node-token
+      register: k3s_token_raw
+      no_log: true
+
+    - name: Set cluster token fact
+      ansible.builtin.set_fact:
+        k3s_join_token: "{{ k3s_token_raw.content | b64decode | trim }}"
+      no_log: true
+
+    - name: Install Helm on primary control plane
+      ansible.builtin.shell: |
+        curl -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash
+      args:
+        creates: /usr/local/bin/helm
+
+- name: Join secondary K3s Control Plane nodes via internal NLB
+  hosts: control_plane[1:]
+  become: true
+  gather_facts: true
+  serial: 1
+  tasks:
+    - name: Check if K3s is already installed
+      ansible.builtin.stat:
+        path: /usr/local/bin/k3s
+      register: k3s_bin
+
+    - name: Join control plane node to embedded etcd cluster via internal NLB
+      ansible.builtin.shell: |
+        curl -sfL https://get.k3s.io | INSTALL_K3S_VERSION="{{ k3s_version | default('v1.30.4+k3s1') }}" \
+          K3S_TOKEN="{{ hostvars[groups['control_plane'][0]]['k3s_join_token'] }}" \
+          K3S_NODE_NAME="{{ inventory_hostname }}" \
+          sh -s - server \
+          --server "https://{{ k3s_api_endpoint }}:6443" \
+          --tls-san "{{ k3s_api_endpoint }}" \
+          --tls-san "{{ private_ip }}" \
+          --disable traefik \
+          --write-kubeconfig-mode 640
+      when: not k3s_bin.stat.exists
+      no_log: true
+      changed_when: true
+
+- name: Join K3s Worker nodes via internal NLB
+  hosts: workers
+  become: true
+  gather_facts: true
+  tasks:
+    - name: Check if K3s agent is already installed
+      ansible.builtin.stat:
+        path: /usr/local/bin/k3s-agent
+      register: k3s_agent_bin
+
+    - name: Install K3s agent on worker node via internal NLB
+      ansible.builtin.shell: |
+        curl -sfL https://get.k3s.io | INSTALL_K3S_VERSION="{{ k3s_version | default('v1.30.4+k3s1') }}" \
+          K3S_URL="https://{{ k3s_api_endpoint }}:6443" \
+          K3S_TOKEN="{{ hostvars[groups['control_plane'][0]]['k3s_join_token'] }}" \
+          K3S_NODE_NAME="{{ inventory_hostname }}" \
+          sh -s - agent
+      when: not k3s_agent_bin.stat.exists
+      no_log: true
+      changed_when: true
+
+- name: Verify cluster health and fetch kubeconfig
+  hosts: control_plane[0]
+  become: true
+  tasks:
+    - name: Wait for all nodes to be Ready
+      ansible.builtin.command: k3s kubectl wait --for=condition=Ready nodes --all --timeout=180s
+      changed_when: false
+
+    - name: Fetch cluster node status
+      ansible.builtin.command: k3s kubectl get nodes -o wide
+      register: cluster_nodes
+      changed_when: false
+
+    - name: Display cluster nodes
+      ansible.builtin.debug:
+        var: cluster_nodes.stdout_lines
+
+    - name: Read kubeconfig for bastion setup
+      ansible.builtin.slurp:
+        src: /etc/rancher/k3s/k3s.yaml
+      register: kubeconfig_raw
+      no_log: true
+
+- name: Install kubeconfig on Bastion pointing to internal NLB
+  hosts: bastion
+  become: true
+  tasks:
+    - name: Ensure .kube directory exists for ubuntu user
+      ansible.builtin.file:
+        path: /home/ubuntu/.kube
+        state: directory
+        owner: ubuntu
+        group: ubuntu
+        mode: "0700"
+
+    - name: Write kubeconfig pointing to internal NLB endpoint
+      ansible.builtin.copy:
+        content: "{{ (hostvars[groups['control_plane'][0]]['kubeconfig_raw'].content | b64decode) | replace('127.0.0.1', k3s_api_endpoint) }}"
+        dest: /home/ubuntu/.kube/config
+        owner: ubuntu
+        group: ubuntu
+        mode: "0600"
+      no_log: true

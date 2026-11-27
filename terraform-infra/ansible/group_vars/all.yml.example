@@ -1,0 +1,14 @@
+---
+# Copy to group_vars/all.yml (excluded from Git)
+project_name: apex-inventory
+environment: production
+aws_region: us-east-1
+
+k3s_version: "v1.30.4+k3s1"
+k3s_nodeport: 30080
+
+# Monitoring (Prometheus + Grafana inside K3s)
+monitoring_namespace: monitoring
+prometheus_retention: "15d"
+# Set grafana_admin_password via Ansible Vault or environment variable:
+# grafana_admin_password: !vault | ...

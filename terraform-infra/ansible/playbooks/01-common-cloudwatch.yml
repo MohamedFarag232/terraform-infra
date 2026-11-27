@@ -1,0 +1,45 @@
+---
+- name: Configure and verify CloudWatch Agent on all EC2 instances
+  hosts: all
+  become: true
+  gather_facts: true
+  tasks:
+    - name: Ensure cwagent user exists
+      ansible.builtin.user:
+        name: cwagent
+        system: true
+        shell: /usr/sbin/nologin
+        create_home: false
+
+    - name: Ensure amazon-cloudwatch-agent package is installed
+      ansible.builtin.stat:
+        path: /opt/aws/amazon-cloudwatch-agent/bin/amazon-cloudwatch-agent-ctl
+      register: cwagent_bin
+
+    - name: Fail clearly if CloudWatch Agent binary is missing
+      ansible.builtin.fail:
+        msg: "amazon-cloudwatch-agent is not installed. Check EC2 user_data bootstrap logs."
+      when: not cwagent_bin.stat.exists
+
+    - name: Fetch and apply CloudWatch Agent configuration from SSM Parameter
+      ansible.builtin.command: >
+        /opt/aws/amazon-cloudwatch-agent/bin/amazon-cloudwatch-agent-ctl
+        -a fetch-config
+        -m ec2
+        -s
+        -c ssm:{{ cw_agent_ssm_parameter }}
+      changed_when: true
+
+    - name: Ensure CloudWatch Agent systemd service is started and enabled
+      ansible.builtin.systemd:
+        name: amazon-cloudwatch-agent
+        state: started
+        enabled: true
+
+    - name: Verify CloudWatch Agent status
+      ansible.builtin.command: >
+        /opt/aws/amazon-cloudwatch-agent/bin/amazon-cloudwatch-agent-ctl
+        -a status
+      register: cwagent_status
+      changed_when: false
+      failed_when: "'running' not in cwagent_status.stdout"

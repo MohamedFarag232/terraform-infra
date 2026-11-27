@@ -1,0 +1,79 @@
+# ==============================================================================
+# terraform.tfvars.example - Apex Inventory Production
+# Copy to terraform.tfvars and fill in environment-specific values.
+# NEVER commit terraform.tfvars to Git.
+# ==============================================================================
+
+project_name = "apex-inventory"
+environment  = "production"
+aws_region   = "us-east-1"
+
+# Networking
+vpc_cidr             = "10.0.0.0/16"
+az_count             = 3
+nat_strategy         = "per_az" # "per_az" (strict HA) or "single" (cost-saving)
+enable_vpc_endpoints = true
+
+# Security (leave empty to enforce SSM Session Manager only, no SSH port 22)
+admin_cidr   = ""
+ssh_key_name = ""
+
+# K3s Compute
+control_plane_count         = 3
+control_plane_instance_type = "t3.medium"
+control_plane_volume_size   = 50
+worker_count                = 2
+worker_instance_type        = "t3.large"
+worker_volume_size          = 50
+k3s_nodeport                = 30080
+
+# Bastion
+bastion_instance_type = "t3.small"
+bastion_volume_size   = 20
+
+# ALB & TLS (REQUIRED in production)
+alb_acm_certificate_arn  = "arn:aws:acm:us-east-1:123456789012:certificate/REPLACE-ME"
+alb_origin_domain        = "api-origin.example.com"
+alb_health_check_path    = "/healthz"
+alb_enable_http_listener = true
+alb_deletion_protection  = true
+
+# CloudFront Custom Domain (optional, ACM cert MUST be in us-east-1)
+cloudfront_custom_domain       = ""
+cloudfront_acm_certificate_arn = ""
+cloudfront_price_class         = "PriceClass_100"
+
+# RDS PostgreSQL 16
+rds_instance_class          = "db.t4g.medium"
+rds_allocated_storage       = 20
+rds_max_allocated_storage   = 100
+rds_multi_az                = true
+rds_backup_retention_period = 7
+rds_deletion_protection     = true
+rds_monitoring_interval     = 60
+
+# Notification Lambda & API Gateway (REQUIRED in production)
+notification_lambda_runtime   = "nodejs20.x"
+notification_lambda_handler   = "index.handler"
+notification_lambda_memory    = 512
+notification_lambda_timeout   = 30
+notification_lambda_zip_path  = "../notification-service/dist/function.zip"
+notification_lambda_s3_bucket = ""
+notification_lambda_s3_key    = ""
+jwt_issuer                    = "https://auth.example.com"
+jwt_audience                  = "apex-inventory"
+cors_allowed_origins          = ["https://app.example.com"]
+
+# S3 Reports Bucket
+s3_versioning_enabled = true
+s3_force_destroy      = false
+s3_lifecycle_days     = 30
+
+# Monitoring & GitHub OIDC
+cloudwatch_log_retention_days = 30
+enable_cloudwatch_alarms      = true
+alarm_notification_emails     = []
+rds_max_connections_threshold = 80
+enable_github_oidc            = true
+github_repo                   = "your-org/apex-inventory"
+github_deploy_branch          = "main"
